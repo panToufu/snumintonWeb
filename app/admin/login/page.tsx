@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useState } from "react";
+import { FormEvent, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 
 export default function AdminLoginPage() {
@@ -8,10 +8,12 @@ export default function AdminLoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const submitting = useRef(false);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (isSubmitting) return;
+    if (submitting.current) return;
+    submitting.current = true;
 
     setIsSubmitting(true);
     setError("");
@@ -31,6 +33,7 @@ export default function AdminLoginPage() {
     } catch {
       setError("연결 상태를 확인한 뒤 다시 시도해주세요.");
     } finally {
+      submitting.current = false;
       setIsSubmitting(false);
     }
   }

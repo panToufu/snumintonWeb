@@ -30,20 +30,23 @@ export async function PATCH(request: Request, { params }: Context) {
     const { id } = await params;
     const supabase = getSupabaseAdmin();
     if (wantsAttendanceUpdate) {
-      const { data: application, error: applicationError } = await supabase.from("applications").select("event_id").eq("id", id).maybeSingle();
+      const { data: application, error: applicationError } = await supabase.from("applications")
+        .select("event_id,event:events(type)").eq("id", id).maybeSingle();
       if (applicationError) return databaseError(applicationError);
       if (!application) return NextResponse.json({ message: "신청 내역을 찾을 수 없습니다." }, { status: 404 });
 
-      const { data: event, error: eventError } = await supabase.from("events").select("type").eq("id", application.event_id).maybeSingle();
-      if (eventError) return databaseError(eventError);
+      const event = Array.isArray(application.event) ? application.event[0] : application.event;
       if (!event || event.type === "special" || event.type === "lightning") {
         return NextResponse.json({ message: "행사와 번개운동은 출석 관리 대상이 아닙니다." }, { status: 400 });
       }
     }
 
-    const { error } = await supabase.from("applications").update(update).eq("id", id);
+    const { data: application, error } = await supabase.from("applications").update(update).eq("id", id)
+      .select("id,event_id,user_name,user_type,phone_number,participation_type,lesson_choice,afterparty_join,level,applied_at,attendance_status,is_paid,guest_source,guest_referrer")
+      .maybeSingle();
     if (error) return databaseError(error);
-    return NextResponse.json({ ok: true });
+    if (!application) return NextResponse.json({ message: "신청 내역을 찾을 수 없습니다." }, { status: 404 });
+    return NextResponse.json({ ok: true, application });
   } catch (error) {
     return databaseError(error);
   }

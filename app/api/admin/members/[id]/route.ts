@@ -17,9 +17,11 @@ export async function PATCH(request: Request, { params }: Context) {
       return NextResponse.json({ message: "직책 정보를 확인해주세요." }, { status: 400 });
     }
     const { id } = await params;
-    const { error } = await getSupabaseAdmin().from("members").update({ user_type: body.user_type }).eq("id", id);
+    const { data, error } = await getSupabaseAdmin().from("members").update({ user_type: body.user_type }).eq("id", id)
+      .select("id,name,user_type").maybeSingle();
     if (error) return databaseError(error);
-    return NextResponse.json({ ok: true });
+    if (!data) return NextResponse.json({ message: "부원을 찾을 수 없습니다." }, { status: 404 });
+    return NextResponse.json({ ok: true, data });
   } catch (error) {
     return databaseError(error);
   }

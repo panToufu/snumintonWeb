@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import FullCalendar from "@fullcalendar/react";
 import type { EventClickArg } from "@fullcalendar/core";
@@ -8,6 +8,9 @@ import dayGridPlugin from "@fullcalendar/daygrid";
 import interactionPlugin from "@fullcalendar/interaction";
 import luxon3Plugin from "@fullcalendar/luxon3";
 import { useAppFeedback } from "@/components/AppFeedback";
+import { ApplicationRoster, withApplicationQueue } from "@/lib/application-roster";
+import { LatestRequest } from "@/lib/async-state";
+import { usePendingActions } from "@/lib/use-pending-actions";
 import { koreaDateInputValue } from "@/lib/attendance-range";
 import type { AdminCalendarEvent, AttendanceEvent, AttendanceRanking, ClubApplication, ClubEvent, ClubMember, EventType } from "@/lib/club-types";
 
@@ -28,6 +31,7 @@ const isAttendanceManagedEvent = (event: Pick<ClubEvent, "type">) => event.type 
 const firstDayOfCurrentKoreaMonth = () => `${koreaDateInputValue().slice(0, 7)}-01`;
 const hourOptions = Array.from({ length: 24 }, (_, hour) => String(hour).padStart(2, "0"));
 const toDateTimeValue = (date: string, hour: string, minute: string) => `${date}T${hour}:${minute}:00`;
+const toCalendarEvent = (event: ClubEvent): AdminCalendarEvent => ({ ...event, start: event.start_at, end: event.end_at ?? undefined, color: eventColor(event.type) });
 
 type HalfHourDateTimePickerProps = {
   label: string;
@@ -76,6 +80,13 @@ function HalfHourDateTimePicker({ label, date, hour, minute, onDateChange, onHou
 export default function AdminDashboard() {
   const router = useRouter();
   const { showToast, askForConfirmation, feedbackUi } = useAppFeedback();
+  const { run, isPending } = usePendingActions();
+  const rankingRequest = useRef(new LatestRequest());
+  const [isRankingLoading, setIsRankingLoading] = useState(false);
+  const [rankingError, setRankingError] = useState<string | null>(null);
+  const [isEventsLoading, setIsEventsLoading] = useState(true);
+  const [isMembersLoading, setIsMembersLoading] = useState(true);
+  const [isSettingsLoading, setIsSettingsLoading] = useState(true);
   
   // 🔥 'fees' 탭을 'submission' (제출 확인)으로 유지/확장
   const [adminTab, setAdminTab] = useState<"calendar" | "daily" | "submission" | "monthly" | "members" | "register" | "special" | "executives" | "settings">("daily");
@@ -84,7 +95,9 @@ export default function AdminDashboard() {
   const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
   const [selectedEventTitle, setSelectedEventTitle] = useState<string>("");
   const [selectedEventDate, setSelectedEventDate] = useState<Date | null>(null);
-  const [applicants, setApplicants] = useState<ClubApplication[]>([]);
+  const [roster] = useState(() => new ApplicationRoster());
+  const rosterState = useSyncExternalStore(roster.subscribe, roster.getSnapshot, roster.getSnapshot);
+  const applicants = withApplicationQueue(rosterState.rows, events.find((event) => event.id === selectedEventId)?.max_capacity ?? 50);
   
   const [members, setMembers] = useState<ClubMember[]>([]);
   const [bulkMemberNames, setBulkMemberNames] = useState("");
@@ -159,9 +172,9 @@ export default function AdminDashboard() {
   const displayedMembers = memberDirectoryTab === "member" ? clubMembers : obMembers;
 
   useEffect(() => {
-    fetchEvents();
-    fetchMembers();
-    fetchSiteSettings();
+    void fetchEvents().catch((error: Error) => showToast(error.message, "error")).finally(() => setIsEventsLoading(false));
+    void fetchMembers().catch((error: Error) => showToast(error.message, "error")).finally(() => setIsMembersLoading(false));
+    void fetchSiteSettings();
   }, []);
 
   useEffect(() => {
@@ -207,28 +220,17 @@ export default function AdminDashboard() {
       if (settings) setSiteSettings(settings);
     } catch (error) {
       console.error("사이트 설정을 불러오지 못했습니다.", error);
+      showToast("사이트 설정을 불러오지 못했습니다. 새로고침 후 다시 시도해주세요.", "error");
+    } finally {
+      setIsSettingsLoading(false);
     }
   };
 
   const fetchApplicants = async (eventId: string) => {
-    const { data } = await adminRequest<{ data: ClubApplication[] }>(`/api/admin/events/${eventId}/applications`);
-    if (data) {
-      const currentEventCapacity = events.find(e => e.id === eventId)?.max_capacity || 50;
-
-      let currentSpot = 0;
-      const processedApps = data.map(app => {
-        if (app.user_type !== 'ob') {
-          currentSpot++; 
-        }
-        return { 
-          ...app, 
-          waitlisted: currentSpot > currentEventCapacity,
-          queueNumber: currentSpot 
-        };
-      });
-
-      setApplicants(processedApps);
-    }
+    await roster.load(eventId, async (id) => {
+      const { data } = await adminRequest<{ data: ClubApplication[] }>(`/api/admin/events/${encodeURIComponent(id)}/applications`);
+      return data;
+    });
   };
 
   const handleEventClickForEdit = (info: EventClickArg) => {
@@ -257,8 +259,9 @@ export default function AdminDashboard() {
             allow_guests: editAllowGuests,
             ...(editEventType === "normal" || editEventType === "lesson" ? { is_attendance_counted: editCountAttendance } : {}),
           };
-      await adminRequest(`/api/admin/events/${editEventId}`, { method: "PATCH", body: JSON.stringify(update) });
-      showToast("일정 정보가 성공적으로 수정되었습니다! ✅", "success"); setIsEditModalOpen(false); fetchEvents();
+      const { data } = await adminRequest<{ data: ClubEvent }>(`/api/admin/events/${editEventId}`, { method: "PATCH", body: JSON.stringify(update) });
+      setEvents((previous) => previous.map((event) => event.id === data.id ? toCalendarEvent(data) : event));
+      showToast("일정 정보가 성공적으로 수정되었습니다! ✅", "success"); setIsEditModalOpen(false);
     } catch (error) { showToast("수정 중 오류가 발생했습니다: " + (error as Error).message, "error"); }
   };
 
@@ -266,7 +269,8 @@ export default function AdminDashboard() {
     if (!await askForConfirmation("정말 이 일정을 삭제하시겠습니까?\n신청자 명단도 함께 모두 삭제됩니다.", "삭제")) return;
     try {
       await adminRequest(`/api/admin/events/${editEventId}`, { method: "DELETE" });
-      showToast("일정이 삭제되었습니다. 🗑️", "success"); setIsEditModalOpen(false); fetchEvents();
+      setEvents((previous) => previous.filter((event) => event.id !== editEventId));
+      showToast("일정이 삭제되었습니다. 🗑️", "success"); setIsEditModalOpen(false);
     } catch (error) { showToast("삭제 중 오류가 발생했습니다: " + (error as Error).message, "error"); }
   };
 
@@ -276,14 +280,15 @@ export default function AdminDashboard() {
     if (namesArray.length === 0) return showToast("유효한 이름이 없습니다.", "error");
     const payload = namesArray.map(name => ({ name: name, user_type: newMemberType }));
     try {
-      await adminRequest("/api/admin/members", { method: "POST", body: JSON.stringify({ members: payload }) });
-      setBulkMemberNames(""); fetchMembers(); showToast(`${namesArray.length}명 추가 완료!`, "success");
+      const { data } = await adminRequest<{ data: ClubMember[] }>("/api/admin/members", { method: "POST", body: JSON.stringify({ members: payload }) });
+      setMembers((previous) => [...previous, ...data].sort((a, b) => a.name.localeCompare(b.name)));
+      setBulkMemberNames(""); showToast(`${namesArray.length}명 추가 완료!`, "success");
     } catch (error) { showToast("오류: " + (error as Error).message, "error"); }
   };
 
   const handleDeleteMember = async (id: string) => {
     if (!await askForConfirmation("정말 이 회원을 삭제하시겠습니까?", "삭제")) return;
-    try { await adminRequest(`/api/admin/members/${id}`, { method: "DELETE" }); fetchMembers(); showToast("명단에서 삭제했습니다.", "success"); }
+    try { await adminRequest(`/api/admin/members/${id}`, { method: "DELETE" }); setMembers((previous) => previous.filter((member) => member.id !== id)); showToast("명단에서 삭제했습니다.", "success"); }
     catch (error) { showToast("삭제 오류: " + (error as Error).message, "error"); }
   };
 
@@ -295,14 +300,15 @@ export default function AdminDashboard() {
     if (['회장', '부회장', '임원진'].includes(matchedMember.user_type)) return showToast(`이미 [${matchedMember.user_type}] 직책을 가지고 있는 부원입니다!`, "info");
 
     try {
-      await adminRequest(`/api/admin/members/${matchedMember.id}`, { method: "PATCH", body: JSON.stringify({ user_type: newExecRole }) });
-      setNewExecName(""); setNewExecRole("임원진"); fetchMembers(); showToast(`${matchedMember.name} 님이 ${newExecRole}(으)로 임명되었습니다! 🎉`, "success");
+      const { data } = await adminRequest<{ data: ClubMember }>(`/api/admin/members/${matchedMember.id}`, { method: "PATCH", body: JSON.stringify({ user_type: newExecRole }) });
+      setMembers((previous) => previous.map((member) => member.id === data.id ? data : member));
+      setNewExecName(""); setNewExecRole("임원진"); showToast(`${matchedMember.name} 님이 ${newExecRole}(으)로 임명되었습니다! 🎉`, "success");
     } catch (error) { showToast("오류: " + (error as Error).message, "error"); }
   };
 
   const handleDeleteExecutive = async (id: string, name: string) => {
     if (!await askForConfirmation(`${name} 님을 임원진에서 해임하고 일반 부원으로 되돌리시겠습니까?`, "해임")) return;
-    try { await adminRequest(`/api/admin/members/${id}`, { method: "PATCH", body: JSON.stringify({ user_type: "member" }) }); fetchMembers(); showToast("임원진 권한을 해제했습니다.", "success"); }
+    try { const { data } = await adminRequest<{ data: ClubMember }>(`/api/admin/members/${id}`, { method: "PATCH", body: JSON.stringify({ user_type: "member" }) }); setMembers((previous) => previous.map((member) => member.id === data.id ? data : member)); showToast("임원진 권한을 해제했습니다.", "success"); }
     catch (error) { showToast("오류: " + (error as Error).message, "error"); }
   };
 
@@ -360,58 +366,79 @@ export default function AdminDashboard() {
   };
 
   const updateAttendanceStatus = async (appId: string, status: string) => {
-    try { await adminRequest(`/api/admin/applications/${appId}`, { method: "PATCH", body: JSON.stringify({ attendance_status: status }) }); if (selectedEventId) fetchApplicants(selectedEventId); }
+    if (applicants.find((app) => app.id === appId)?.attendance_status === status) return;
+    try { await roster.update(appId, { attendance_status: status }, async () => {
+      const { application } = await adminRequest<{ application: ClubApplication }>(`/api/admin/applications/${appId}`, { method: "PATCH", body: JSON.stringify({ attendance_status: status }) });
+      return application;
+    }); }
     catch (error) { showToast("상태 업데이트 오류: " + (error as Error).message, "error"); }
   };
 
   const togglePaymentStatus = async (appId: string, currentStatus: boolean) => {
-    try { await adminRequest(`/api/admin/applications/${appId}`, { method: "PATCH", body: JSON.stringify({ is_paid: !currentStatus }) }); if (selectedEventId) fetchApplicants(selectedEventId); }
+    try { await roster.update(appId, { is_paid: !currentStatus }, async () => {
+      const { application } = await adminRequest<{ application: ClubApplication }>(`/api/admin/applications/${appId}`, { method: "PATCH", body: JSON.stringify({ is_paid: !currentStatus }) });
+      return application;
+    }); }
     catch (error) { showToast("제출 상태 업데이트 오류: " + (error as Error).message, "error"); }
   };
 
   const handleSaveAppEdit = async () => {
     if (!editAppTarget) return;
     try {
-      await adminRequest(`/api/admin/applications/${editAppTarget.id}`, { method: "PATCH", body: JSON.stringify({ participation_type: editAppTarget.participation_type, lesson_choice: editAppTarget.lesson_choice, afterparty_join: editAppTarget.afterparty_join, level: editAppTarget.level }) });
+      const patch = { participation_type: editAppTarget.participation_type, lesson_choice: editAppTarget.lesson_choice, afterparty_join: editAppTarget.afterparty_join, level: editAppTarget.level };
+      const saved = await roster.update(editAppTarget.id, patch, async () => {
+        const { application } = await adminRequest<{ application: ClubApplication }>(`/api/admin/applications/${editAppTarget.id}`, { method: "PATCH", body: JSON.stringify(patch) });
+        return application;
+      });
+      if (!saved) return;
       setIsEditAppModalOpen(false);
-      if (selectedEventId) fetchApplicants(selectedEventId);
       showToast("신청 정보를 수정했습니다.", "success");
     } catch (error) { showToast("수정 오류: " + (error as Error).message, "error"); }
   };
 
   const handleDeleteApplication = async (appId: string) => {
     if (!await askForConfirmation("이 신청 내역을 삭제하시겠습니까?", "삭제")) return;
-    try { await adminRequest(`/api/admin/applications/${appId}`, { method: "DELETE" }); if (selectedEventId) fetchApplicants(selectedEventId); showToast("신청 내역을 삭제했습니다.", "success"); }
+    try { if (await roster.remove(appId, () => adminRequest(`/api/admin/applications/${appId}`, { method: "DELETE" }))) showToast("신청 내역을 삭제했습니다.", "success"); }
     catch (error) { showToast("삭제 오류: " + (error as Error).message, "error"); }
   };
 
   const calculateRanking = useCallback(async () => {
-    if (members.length === 0) return;
-    
-    const activeMembers = members.filter(m => m.user_type !== 'ob');
+    const isCurrent = rankingRequest.current.begin();
+    setIsRankingLoading(true);
+    setRankingError(null);
+    setMonthlyRanking([]);
+    setMonthEventsList([]);
+    try {
+      const activeMembers = members.filter(m => m.user_type !== 'ob');
 
-    const query = attendanceViewMode === "range" && attendanceDateRange
-      ? new URLSearchParams({ start_date: attendanceDateRange.startDate, end_date: attendanceDateRange.endDate })
-      : new URLSearchParams({ year: String(currentYear), month: String(currentMonth) });
-    const { events: eventsList, applications: apps } = await adminRequest<{ events: AttendanceEvent[]; applications: ClubApplication[] }>(`/api/admin/attendance-report?${query}`);
-    setMonthEventsList(eventsList);
-    const eventIds = eventsList.map(e => e.id);
+      const query = attendanceViewMode === "range" && attendanceDateRange
+        ? new URLSearchParams({ start_date: attendanceDateRange.startDate, end_date: attendanceDateRange.endDate })
+        : new URLSearchParams({ year: String(currentYear), month: String(currentMonth) });
+      const { events: eventsList, applications: apps } = await adminRequest<{ events: AttendanceEvent[]; applications: ClubApplication[] }>(`/api/admin/attendance-report?${query}`);
+      if (!isCurrent()) return;
+      setMonthEventsList(eventsList);
+      const eventIds = eventsList.map(e => e.id);
 
-    if (eventIds.length === 0) { setMonthlyRanking(activeMembers.map(m => ({ ...m, count: 0, attendanceRecord: {} }))); return; }
+      if (eventIds.length === 0) { setMonthlyRanking(activeMembers.map(m => ({ ...m, count: 0, attendanceRecord: {} }))); return; }
     
-    const ranking = activeMembers.map(m => {
-      const memberApps = apps?.filter(a => a.user_name === m.name) || [];
-      let count = 0;
-      const attendanceRecord: Record<string, string> = {};
-      memberApps.forEach(a => {
-        const status = a.attendance_status || 'none';
-        attendanceRecord[a.event_id] = status;
-        if (status === 'present' || status === 'late') count++;
+      const ranking = activeMembers.map(m => {
+        const memberApps = apps?.filter(a => a.user_name === m.name) || [];
+        let count = 0;
+        const attendanceRecord: Record<string, string> = {};
+        memberApps.forEach(a => {
+          const status = a.attendance_status || 'none';
+          attendanceRecord[a.event_id] = status;
+          if (status === 'present' || status === 'late') count++;
+        });
+        return { ...m, count, attendanceRecord };
       });
-      return { ...m, count, attendanceRecord };
-    });
-    ranking.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
-    setMonthlyRanking(ranking);
+      ranking.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      setMonthlyRanking(ranking);
+    } catch (error) {
+      if (isCurrent()) setRankingError(error instanceof Error ? error.message : "출석부를 불러오지 못했습니다.");
+    } finally {
+      if (isCurrent()) setIsRankingLoading(false);
+    }
   }, [attendanceDateRange, attendanceViewMode, currentMonth, currentYear, members]);
 
   const moveCurrentMonth = (direction: -1 | 1) => {
@@ -460,8 +487,9 @@ export default function AdminDashboard() {
       }; 
     });
     try {
-      await adminRequest("/api/admin/events", { method: "POST", body: JSON.stringify({ events: payload }) });
-      showToast(`${regDates.length}개 등록 완료!`, "success"); fetchEvents(); setAdminTab("calendar");
+      const { data } = await adminRequest<{ data: ClubEvent[] }>("/api/admin/events", { method: "POST", body: JSON.stringify({ events: payload }) });
+      setEvents((previous) => [...previous, ...data.map(toCalendarEvent)]);
+      showToast(`${regDates.length}개 등록 완료!`, "success"); setAdminTab("calendar");
     } catch (error) { showToast("등록 중 오류가 발생했습니다: " + (error as Error).message, "error"); }
   };
 
@@ -499,7 +527,8 @@ export default function AdminDashboard() {
     };
     
     try {
-      await adminRequest("/api/admin/events", { method: "POST", body: JSON.stringify({ events: [payload] }) });
+      const { data } = await adminRequest<{ data: ClubEvent[] }>("/api/admin/events", { method: "POST", body: JSON.stringify({ events: [payload] }) });
+      setEvents((previous) => [...previous, ...data.map(toCalendarEvent)]);
       showToast(`${eventLabel} 등록 완료! 🎉`, "success");
       setSpEventTitle("");
       setSpEventType("special");
@@ -516,7 +545,6 @@ export default function AdminDashboard() {
       setSpEventCapacity(50);
       setSpEventAfterparty(false);
       setSpEventAllowRegistration(true);
-      fetchEvents();
       setAdminTab("calendar");
     } catch (error) { showToast(`${eventLabel} 등록 중 오류가 발생했습니다: ` + (error as Error).message, "error"); }
   };
@@ -537,6 +565,7 @@ export default function AdminDashboard() {
 
   useEffect(() => {
     if (adminTab === "monthly") void calculateRanking();
+    return () => rankingRequest.current.invalidate();
   }, [adminTab, calculateRanking]);
 
   const currentSelectedEventObj = events.find(e => e.id === selectedEventId);
@@ -564,6 +593,7 @@ export default function AdminDashboard() {
 
   return (
     <div className="min-h-screen bg-slate-50 p-2 md:p-8">
+      {(isPending("event-write") || isPending("event-create") || isPending("members-write")) && <p className="fixed top-4 left-1/2 -translate-x-1/2 z-[150] rounded-xl bg-slate-900 px-4 py-2 text-sm text-white" role="status">처리 중...</p>}
       <style dangerouslySetInnerHTML={{__html: `
         .fc .fc-toolbar-title { font-size: 1.1rem !important; font-weight: 900; }
         .fc .fc-button { padding: 0.3em 0.6em; font-size: 0.8rem; }
@@ -605,8 +635,9 @@ export default function AdminDashboard() {
           </div>
         </div>
 
+          {(adminTab === "daily" || adminTab === "submission") && rosterState.status === "loading" && <p className="p-3 text-sm text-slate-500" role="status">명단을 불러오는 중...</p>}
+          {(adminTab === "daily" || adminTab === "submission") && rosterState.error && <p className="p-3 text-sm text-rose-600" role="alert">{rosterState.error} <button onClick={() => selectedEventId && void fetchApplicants(selectedEventId)} className="underline">다시 시도</button></p>}
         <div className="flex flex-1 flex-col md:flex-row min-h-0 bg-slate-50">
-          
           {adminTab === "daily" && (
             <>
               <div className="w-full md:w-[55%] border-b md:border-b-0 md:border-r border-slate-200 p-3 md:p-6 overflow-y-auto bg-white custom-scrollbar">
@@ -628,7 +659,7 @@ export default function AdminDashboard() {
                     </div>
 
                     <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm mb-6">
-                      {attendanceDisplayList.length === 0 ? <div className="p-8 text-center text-slate-400 text-sm">{selectedAttendanceEvent ? "출석 체크할 부원이 없습니다." : "신청자가 없습니다."}</div> : attendanceDisplayList.map((app) => {
+                      {rosterState.status !== "loaded" ? null : attendanceDisplayList.length === 0 ? <div className="p-8 text-center text-slate-400 text-sm">{selectedAttendanceEvent ? "출석 체크할 부원이 없습니다." : "신청자가 없습니다."}</div> : attendanceDisplayList.map((app) => {
                           const status = app.attendance_status || 'none';
                           
                           let partialText = "";
@@ -646,8 +677,8 @@ export default function AdminDashboard() {
                                   <span className="text-[10px] font-bold text-slate-400 ml-1">(정원 초과)</span>
                                 </div>
                                 <div className="flex gap-1 md:gap-1.5 mt-2 md:mt-0 w-full md:w-auto justify-end">
-                                  <button onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 정보 수정">✏️</button>
-                                  <button onClick={() => handleDeleteApplication(app.id)} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
+                                  <button disabled={rosterState.pending.has(app.id)} onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 정보 수정">✏️</button>
+                                  <button disabled={rosterState.pending.has(app.id) || isPending(`delete-${app.id}`)} onClick={() => void run(`delete-${app.id}`, () => handleDeleteApplication(app.id))} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
                                 </div>
                               </div>
                             );
@@ -668,14 +699,17 @@ export default function AdminDashboard() {
                               </div>
                               
                               <div className="flex items-center gap-2 md:gap-3 w-full md:w-auto justify-end">
-                                {selectedAttendanceEvent && <div className="flex rounded-lg overflow-hidden shadow-sm border border-slate-200">
-                                  <button onClick={() => updateAttendanceStatus(app.id, 'present')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${presentClass}`}>출석</button>
-                                  <button onClick={() => updateAttendanceStatus(app.id, 'late')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${lateClass}`}>지각</button>
-                                  <button onClick={() => updateAttendanceStatus(app.id, 'absent')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${absentClass}`}>불참</button>
-                                  <button onClick={() => updateAttendanceStatus(app.id, 'none')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all ${noneClass}`}>대기</button>
+                                {selectedAttendanceEvent && <div className="flex items-center gap-1" aria-busy={rosterState.pending.has(app.id)}>
+                                  {rosterState.pending.has(app.id) && <span className="text-[10px] text-slate-500" role="status">저장 중...</span>}
+                                  <div className="flex rounded-lg overflow-hidden shadow-sm border border-slate-200">
+                                  <button disabled={rosterState.pending.has(app.id)} aria-pressed={status === 'present'} onClick={() => updateAttendanceStatus(app.id, 'present')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${presentClass}`}>출석</button>
+                                  <button disabled={rosterState.pending.has(app.id)} aria-pressed={status === 'late'} onClick={() => updateAttendanceStatus(app.id, 'late')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${lateClass}`}>지각</button>
+                                  <button disabled={rosterState.pending.has(app.id)} aria-pressed={status === 'absent'} onClick={() => updateAttendanceStatus(app.id, 'absent')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all border-r ${absentClass}`}>불참</button>
+                                  <button disabled={rosterState.pending.has(app.id)} aria-pressed={status === 'none'} onClick={() => updateAttendanceStatus(app.id, 'none')} className={`px-2 md:px-3 py-1.5 text-[10px] md:text-xs font-bold transition-all ${noneClass}`}>대기</button>
+                                  </div>
                                 </div>}
-                                <button onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0 ml-1" title="신청 정보 수정">✏️</button>
-                                <button onClick={() => handleDeleteApplication(app.id)} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
+                                <button disabled={rosterState.pending.has(app.id)} onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0 ml-1" title="신청 정보 수정">✏️</button>
+                                <button disabled={rosterState.pending.has(app.id) || isPending(`delete-${app.id}`)} onClick={() => void run(`delete-${app.id}`, () => handleDeleteApplication(app.id))} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
                               </div>
                             </div>
                           );
@@ -706,8 +740,8 @@ export default function AdminDashboard() {
                                 {app.participation_type !== 'full' && <span className="text-[8px] md:text-[10px] bg-amber-50 text-amber-600 border border-amber-200 px-1 md:px-1.5 py-0.5 rounded font-bold flex-shrink-0">{app.participation_type === 'partial_7_9' ? '부분참(19-21)' : '부분참(20-22)'}</span>}
                               </div>
                               <div className="flex gap-1 md:gap-1.5 mt-2 md:mt-0 w-full md:w-auto justify-end">
-                                <button onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 정보 수정">✏️</button>
-                                <button onClick={() => handleDeleteApplication(app.id)} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
+                                <button disabled={rosterState.pending.has(app.id)} onClick={() => { setEditAppTarget(app); setIsEditAppModalOpen(true); }} className="p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 정보 수정">✏️</button>
+                                <button disabled={rosterState.pending.has(app.id) || isPending(`delete-${app.id}`)} onClick={() => void run(`delete-${app.id}`, () => handleDeleteApplication(app.id))} className="p-1.5 text-slate-300 hover:bg-red-50 hover:text-red-500 rounded-lg transition-colors text-xs md:text-sm flex-shrink-0" title="신청 삭제">✕</button>
                               </div>
                             </div>
                           ))}
@@ -746,15 +780,15 @@ export default function AdminDashboard() {
                         <span className="bg-amber-100 text-amber-700 text-[10px] px-2 py-0.5 rounded-full">{lateList.length}명</span>
                       </h3>
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm">
-                        {lateList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">지각 인원이 없습니다.</div> : lateList.map(app => (
+                        {rosterState.status !== "loaded" ? null : lateList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">지각 인원이 없습니다.</div> : lateList.map(app => (
                           <div key={app.id} className="flex items-center justify-between p-3.5 hover:bg-slate-50 transition-colors">
                             <div className="flex items-center gap-2">
                               <span className="font-bold text-slate-800 text-sm">{app.user_name}</span>
                               <span className="text-[10px] bg-amber-50 text-amber-600 border border-amber-200 px-1.5 py-0.5 rounded font-bold">지각</span>
                             </div>
                             <label className="flex items-center gap-2 cursor-pointer bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition-colors">
-                              <span className={`text-xs font-bold ${app.is_paid ? 'text-indigo-600' : 'text-slate-400'}`}>{app.is_paid ? '제출 완료' : '미제출'}</span>
-                              <input type="checkbox" checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
+                              <span className={`text-xs font-bold ${app.is_paid ? 'text-indigo-600' : 'text-slate-400'}`}>{rosterState.pending.has(app.id) ? '저장 중...' : app.is_paid ? '제출 완료' : '미제출'}</span>
+                              <input type="checkbox" disabled={rosterState.pending.has(app.id)} aria-busy={rosterState.pending.has(app.id)} checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
                             </label>
                           </div>
                         ))}
@@ -768,15 +802,15 @@ export default function AdminDashboard() {
                         <span className="bg-red-100 text-red-700 text-[10px] px-2 py-0.5 rounded-full">{absenceList.length}명</span>
                       </h3>
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm">
-                        {absenceList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">불참 인원이 없습니다.</div> : absenceList.map(app => (
+                        {rosterState.status !== "loaded" ? null : absenceList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">불참 인원이 없습니다.</div> : absenceList.map(app => (
                           <div key={app.id} className="flex items-center justify-between p-3.5 hover:bg-slate-50 transition-colors">
                             <div className="flex items-center gap-2">
                               <span className="font-bold text-slate-800 text-sm">{app.user_name}</span>
                               <span className="text-[10px] bg-red-50 text-red-600 border border-red-200 px-1.5 py-0.5 rounded font-bold">불참</span>
                             </div>
                             <label className="flex items-center gap-2 cursor-pointer bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition-colors">
-                              <span className={`text-xs font-bold ${app.is_paid ? 'text-indigo-600' : 'text-slate-400'}`}>{app.is_paid ? '납부 완료' : '미납'}</span>
-                              <input type="checkbox" checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
+                              <span className={`text-xs font-bold ${app.is_paid ? 'text-indigo-600' : 'text-slate-400'}`}>{rosterState.pending.has(app.id) ? '저장 중...' : app.is_paid ? '납부 완료' : '미납'}</span>
+                              <input type="checkbox" disabled={rosterState.pending.has(app.id)} aria-busy={rosterState.pending.has(app.id)} checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
                             </label>
                           </div>
                         ))}
@@ -791,7 +825,7 @@ export default function AdminDashboard() {
                         <span className="bg-emerald-100 text-emerald-700 text-[10px] px-2 py-0.5 rounded-full">{guestList.length}명</span>
                       </h3>
                       <div className="divide-y divide-slate-100 border border-slate-200 rounded-xl overflow-hidden bg-white shadow-sm">
-                        {guestList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">게스트 신청자가 없습니다.</div> : guestList.map(app => (
+                        {rosterState.status !== "loaded" ? null : guestList.length === 0 ? <div className="p-4 text-center text-slate-400 text-xs">게스트 신청자가 없습니다.</div> : guestList.map(app => (
                           <div key={app.id} className="flex items-center justify-between p-3.5 hover:bg-slate-50 transition-colors">
                             <div className="flex flex-col">
                               <div className="flex items-center gap-2">
@@ -807,7 +841,7 @@ export default function AdminDashboard() {
                             </div>
                             <label className="flex items-center gap-2 cursor-pointer bg-slate-50 border border-slate-200 px-3 py-1.5 rounded-lg hover:bg-slate-100 transition-colors">
                               <span className={`text-xs font-bold ${app.is_paid ? 'text-indigo-600' : 'text-slate-400'}`}>{app.is_paid ? '입금 완료' : '미납'}</span>
-                                <input type="checkbox" checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
+                                <input type="checkbox" disabled={rosterState.pending.has(app.id)} aria-busy={rosterState.pending.has(app.id)} checked={app.is_paid || false} onChange={() => togglePaymentStatus(app.id, Boolean(app.is_paid))} className="w-4 h-4 accent-indigo-500 rounded" />
                             </label>
                           </div>
                         ))}
@@ -883,7 +917,9 @@ export default function AdminDashboard() {
                       ))}
                     </tbody>
                   </table>
-                  {monthlyRanking.length === 0 && <div className="p-8 text-center text-slate-400 text-sm">등록된 부원 명단이 없습니다.</div>}
+                  {isRankingLoading && <p className="p-4 text-sm text-slate-500" role="status">출석부를 불러오는 중...</p>}
+                  {rankingError && <p className="p-4 text-sm text-rose-600" role="alert">{rankingError} <button className="underline" onClick={() => void calculateRanking()}>다시 시도</button></p>}
+                  {!isRankingLoading && !rankingError && monthlyRanking.length === 0 && <div className="p-8 text-center text-slate-400 text-sm">등록된 부원 명단이 없습니다.</div>}
                 </div>
               </div>
             </div>
@@ -900,7 +936,7 @@ export default function AdminDashboard() {
                       <option value="member">부원</option>
                       <option value="ob">OB</option>
                     </select>
-                    <button onClick={handleAddMembers} className="px-4 py-2 bg-emerald-500 text-white font-black rounded-xl hover:bg-emerald-600 text-sm">등록</button>
+                    <button disabled={isMembersLoading || isPending("members-write")} onClick={() => void run("members-write", handleAddMembers)} className="px-4 py-2 bg-emerald-500 text-white font-black rounded-xl hover:bg-emerald-600 text-sm">등록</button>
                   </div>
                 </div>
                 <div className="bg-white rounded-2xl shadow-sm border border-slate-100 overflow-hidden">
@@ -915,7 +951,7 @@ export default function AdminDashboard() {
                     {displayedMembers.length === 0 ? <div className="p-8 text-center text-sm text-slate-400">등록된 {memberDirectoryTab === "member" ? "부원" : "OB"}이 없습니다.</div> : displayedMembers.map(m => (
                       <div key={m.id} className="flex justify-between items-center p-3 hover:bg-slate-50 transition-colors">
                         <div className="flex items-center gap-3"><span className="font-bold text-sm text-slate-800">{m.name}</span>{getRoleBadge(m.user_type)}</div>
-                        <button onClick={() => handleDeleteMember(m.id)} className="text-xs text-red-400 hover:text-red-600 px-2 py-1 transition-colors">삭제</button>
+                        <button disabled={isMembersLoading || isPending("members-write")} onClick={() => void run("members-write", () => handleDeleteMember(m.id))} className="text-xs text-red-400 hover:text-red-600 px-2 py-1 transition-colors">삭제</button>
                       </div>
                     ))}
                   </div>
@@ -936,7 +972,7 @@ export default function AdminDashboard() {
                       <select value={newExecRole} onChange={(e) => setNewExecRole(e.target.value)} className="w-full md:w-auto px-4 py-3 border-2 border-slate-100 focus:border-rose-400 rounded-xl text-sm font-bold outline-none bg-white">
                         <option value="회장">회장</option><option value="부회장">부회장</option><option value="임원진">일반 임원진</option>
                       </select>
-                      <button onClick={handleAddExecutive} className="w-full md:w-24 px-4 py-3 bg-rose-500 text-white font-black rounded-xl hover:bg-rose-600 text-sm shadow-sm transition-colors whitespace-nowrap">임명하기</button>
+                      <button disabled={isMembersLoading || isPending("members-write")} onClick={() => void run("members-write", handleAddExecutive)} className="w-full md:w-24 px-4 py-3 bg-rose-500 text-white font-black rounded-xl hover:bg-rose-600 text-sm shadow-sm transition-colors whitespace-nowrap">임명하기</button>
                     </div>
                   </div>
                 </div>
@@ -946,7 +982,7 @@ export default function AdminDashboard() {
                     {executives.length === 0 ? <div className="p-8 text-center text-slate-400 text-sm">임명된 임원진이 없습니다.</div> : executives.map((exec) => (
                         <div key={exec.id} className="flex justify-between items-center p-4 hover:bg-slate-50 transition-colors">
                           <div className="flex items-center gap-3"><span className="font-bold text-slate-800 text-base">{exec.name}</span>{getRoleBadge(exec.user_type)}</div>
-                          <button onClick={() => handleDeleteExecutive(exec.id, exec.name)} className="text-xs text-slate-400 hover:text-red-500 px-3 py-1.5 hover:bg-red-50 rounded-lg transition-colors font-bold border border-slate-200 hover:border-red-200 bg-white">해임</button>
+                          <button disabled={isMembersLoading || isPending("members-write")} onClick={() => void run("members-write", () => handleDeleteExecutive(exec.id, exec.name))} className="text-xs text-slate-400 hover:text-red-500 px-3 py-1.5 hover:bg-red-50 rounded-lg transition-colors font-bold border border-slate-200 hover:border-red-200 bg-white">해임</button>
                         </div>
                       ))}
                   </div>
@@ -1002,8 +1038,8 @@ export default function AdminDashboard() {
                   </div>
                 </section>
 
-                <button type="button" onClick={handleSaveSiteSettings} disabled={isSavingSettings} className="w-full rounded-xl bg-slate-900 px-5 py-4 text-sm font-black text-white transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50">
-                  {isSavingSettings ? "저장 중..." : "설정 저장"}
+                <button type="button" onClick={() => void run("settings-write", handleSaveSiteSettings)} disabled={isSettingsLoading || isSavingSettings || isPending("settings-write")} className="w-full rounded-xl bg-slate-900 px-5 py-4 text-sm font-black text-white transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-50">
+                  {isSettingsLoading ? "설정을 불러오는 중..." : isSavingSettings ? "저장 중..." : "설정 저장"}
                 </button>
               </div>
             </div>
@@ -1057,7 +1093,7 @@ export default function AdminDashboard() {
                 <div className="bg-slate-900 p-5 md:p-6 rounded-3xl shadow-xl text-white flex flex-col justify-center items-center text-center">
                   <span className="text-slate-400 text-xs md:text-sm font-bold mb-1 md:mb-2">선택된 날짜</span>
                   <div className="text-3xl md:text-4xl font-black mb-4 md:mb-6 text-purple-400">{regDates.length}일</div>
-                  <button onClick={handleBulkRegister} disabled={regDates.length === 0} className="w-full py-3.5 md:py-4 bg-purple-500 text-white font-black rounded-xl hover:bg-purple-600 transition-colors disabled:opacity-50 shadow-lg shadow-purple-500/30 text-sm md:text-base">일괄 등록하기 🚀</button>
+                  <button onClick={() => void run("event-create", handleBulkRegister)} disabled={isEventsLoading || regDates.length === 0 || isPending("event-create")} className="w-full py-3.5 md:py-4 bg-purple-500 text-white font-black rounded-xl hover:bg-purple-600 transition-colors disabled:opacity-50 shadow-lg shadow-purple-500/30 text-sm md:text-base">일괄 등록하기 🚀</button>
                 </div>
               </div>
             </div>
@@ -1130,7 +1166,7 @@ export default function AdminDashboard() {
                     </div>
                   )}
 
-                  <button onClick={handleRegisterSpecialEvent} className={`w-full py-4 text-white font-black rounded-xl transition-colors shadow-lg text-sm md:text-base mt-6 ${spEventType === "lightning" ? "bg-amber-500 hover:bg-amber-600 shadow-amber-500/30" : "bg-pink-500 hover:bg-pink-600 shadow-pink-500/30"}`}>
+                  <button disabled={isEventsLoading || isPending("event-create")} onClick={() => void run("event-create", handleRegisterSpecialEvent)} className={`w-full py-4 text-white font-black rounded-xl transition-colors shadow-lg text-sm md:text-base mt-6 ${spEventType === "lightning" ? "bg-amber-500 hover:bg-amber-600 shadow-amber-500/30" : "bg-pink-500 hover:bg-pink-600 shadow-pink-500/30"}`}>
                     {spEventType === "lightning" ? "번개운동 등록하기 ⚡" : "행사 등록하기 🚀"}
                   </button>
                 </div>
@@ -1185,15 +1221,15 @@ export default function AdminDashboard() {
               </div>}
               
               <div className="flex gap-2 md:gap-3 mt-2 md:mt-4">
-                <button onClick={handleDeleteEvent} className="px-4 py-3 bg-red-50 text-red-500 font-bold text-sm rounded-xl hover:bg-red-100 transition-colors border border-red-100 whitespace-nowrap">🗑️ 삭제</button>
-                <button onClick={handleUpdateEvent} className="flex-1 py-3 bg-amber-400 text-amber-900 font-black text-sm rounded-xl hover:bg-amber-500 transition-colors shadow-lg shadow-amber-400/30">수정 저장</button>
+                <button disabled={isPending("event-write")} onClick={() => void run("event-write", handleDeleteEvent)} className="px-4 py-3 bg-red-50 text-red-500 font-bold text-sm rounded-xl hover:bg-red-100 transition-colors border border-red-100 whitespace-nowrap">🗑️ 삭제</button>
+                <button disabled={isPending("event-write")} onClick={() => void run("event-write", handleUpdateEvent)} className="flex-1 py-3 bg-amber-400 text-amber-900 font-black text-sm rounded-xl hover:bg-amber-500 transition-colors shadow-lg shadow-amber-400/30">수정 저장</button>
               </div>
             </div>
           </div>
         )}
 
         {isEditAppModalOpen && editAppTarget && (
-          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[200] p-4" onClick={() => setIsEditAppModalOpen(false)}>
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center z-[200] p-4" onClick={() => { if (!rosterState.pending.has(editAppTarget.id)) setIsEditAppModalOpen(false); }}>
             <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl w-full max-w-sm border border-slate-100 flex flex-col gap-4 md:gap-5 animate-in fade-in zoom-in duration-200" onClick={(e) => e.stopPropagation()}>
               <h3 className="font-black text-lg text-slate-800 border-b border-slate-100 pb-3">
                 <span className="text-blue-600">{editAppTarget.user_name}</span> 님의 신청 정보
@@ -1251,8 +1287,8 @@ export default function AdminDashboard() {
               )}
 
               <div className="flex gap-2 mt-4">
-                 <button onClick={() => setIsEditAppModalOpen(false)} className="flex-1 py-3.5 bg-slate-100 text-slate-500 font-bold text-sm rounded-xl hover:bg-slate-200 transition-colors">취소</button>
-                 <button onClick={handleSaveAppEdit} className="flex-1 py-3.5 bg-blue-600 text-white font-bold text-sm rounded-xl hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/30">수정 완료</button>
+                 <button disabled={Boolean(editAppTarget && rosterState.pending.has(editAppTarget.id))} onClick={() => setIsEditAppModalOpen(false)} className="flex-1 py-3.5 bg-slate-100 text-slate-500 font-bold text-sm rounded-xl hover:bg-slate-200 transition-colors">취소</button>
+                 <button disabled={Boolean(editAppTarget && rosterState.pending.has(editAppTarget.id))} onClick={handleSaveAppEdit} className="flex-1 py-3.5 bg-blue-600 text-white font-bold text-sm rounded-xl hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/30">{rosterState.pending.has(editAppTarget.id) ? "저장 중..." : "수정 완료"}</button>
               </div>
             </div>
           </div>

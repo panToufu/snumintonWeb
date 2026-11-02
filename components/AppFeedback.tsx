@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 type ToastTone = "success" | "error" | "info";
 
@@ -25,6 +25,7 @@ const toastStyles: Record<ToastTone, string> = {
 export function useAppFeedback() {
   const [toast, setToast] = useState<Toast | null>(null);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const confirmationOpen = useRef(false);
 
   useEffect(() => {
     if (!toast) return;
@@ -37,6 +38,8 @@ export function useAppFeedback() {
   }, []);
 
   const askForConfirmation = useCallback((message: string, confirmLabel = "확인") => {
+    if (confirmationOpen.current) return Promise.resolve(false);
+    confirmationOpen.current = true;
     return new Promise<boolean>((resolve) => {
       setConfirmation({ message, confirmLabel, resolve });
     });
@@ -44,6 +47,7 @@ export function useAppFeedback() {
 
   const settleConfirmation = useCallback((approved: boolean) => {
     if (!confirmation) return;
+    confirmationOpen.current = false;
     confirmation.resolve(approved);
     setConfirmation(null);
   }, [confirmation]);

@@ -22,9 +22,11 @@ export async function PATCH(request: Request, { params }: Context) {
     if (Array.isArray(body.participating_execs)) update.participating_execs = body.participating_execs.filter((name): name is string => typeof name === "string").map((name) => name.slice(0, 80));
     if (Object.keys(update).length === 0) return NextResponse.json({ message: "수정할 내용을 확인해주세요." }, { status: 400 });
 
-    const { error } = await getSupabaseAdmin().from("events").update(update).eq("id", id);
+    const { data, error } = await getSupabaseAdmin().from("events").update(update).eq("id", id)
+      .select("id,title,type,start_at,end_at,location,max_capacity,participating_execs,allow_registration,allow_guests,has_afterparty,ask_level,is_attendance_counted,registration_start_at,color").maybeSingle();
     if (error) return databaseError(error);
-    return NextResponse.json({ ok: true });
+    if (!data) return NextResponse.json({ message: "일정을 찾을 수 없습니다." }, { status: 404 });
+    return NextResponse.json({ ok: true, data });
   } catch (error) {
     return databaseError(error);
   }

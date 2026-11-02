@@ -7,6 +7,8 @@ import dayGridPlugin from "@fullcalendar/daygrid";
 import interactionPlugin from "@fullcalendar/interaction";
 import luxon3Plugin from "@fullcalendar/luxon3";
 import { useAppFeedback } from "@/components/AppFeedback";
+import { LatestRequest } from "@/lib/async-state";
+import { usePendingActions } from "@/lib/use-pending-actions";
 import SiteNotice from "@/components/SiteNotice";
 import { koreaDateInputValue } from "@/lib/attendance-range";
 import { MAX_OB_APPLICATIONS_PER_EVENT } from "@/lib/application-policy";
@@ -221,11 +223,17 @@ export default function Home() {
   const [lang, setLang] = useState<"ko" | "en">("ko");
   const t = dict[lang]; 
   const { showToast, feedbackUi } = useAppFeedback();
+  const { run, isPending } = usePendingActions();
+  const rankingRequest = useRef(new LatestRequest());
+  const attendanceAccessRequest = useRef(new LatestRequest());
+  const [isRankingLoading, setIsRankingLoading] = useState(false);
+  const [rankingError, setRankingError] = useState<string | null>(null);
 
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [polls, setPolls] = useState<ClubPoll[]>([]);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedEvent, setSelectedEvent] = useState<SelectedClubEvent | null>(null);
+  const selectedEventId = useRef<string | null>(null);
   const [applicantState, setApplicantState] = useState<{ eventId: string; data: ClubApplication[]; status: "loading" | "loaded" | "error" } | null>(null);
   const applicantRequestId = useRef(0);
   const currentApplicants = applicantState?.eventId === selectedEvent?.id ? applicantState : null;
@@ -266,7 +274,7 @@ export default function Home() {
   const [paymentSettings, setPaymentSettings] = useState<PaymentSettings>(defaultPaymentSettings);
 
   const [currentTime, setCurrentTime] = useState(new Date());
-  const [isSubmitting, setIsSubmitting] = useState(false); 
+  const isSubmitting = isPending("application");
 
   // 🔥 서버 시간 동기화
   const [timeOffset, setTimeOffset] = useState<number>(0);
@@ -292,6 +300,8 @@ export default function Home() {
     if (isAnyModalOpen) {
       window.history.pushState(null, "", window.location.href);
       const handlePopState = () => {
+        selectedEventId.current = null;
+        applicantRequestId.current++;
         setIsModalOpen(false);
         setIsRankingModalOpen(false);
         setIsAttendanceAuthOpen(false);
@@ -304,16 +314,18 @@ export default function Home() {
 
   useEffect(() => {
     const restoreAttendanceAccess = async () => {
+      const isCurrent = attendanceAccessRequest.current.begin();
       try {
         const { authorized } = await publicRequest<{ authorized: boolean }>("/api/public/attendance/access");
-        setIsAttendanceAuthenticated(authorized);
+        if (isCurrent()) setIsAttendanceAuthenticated(authorized);
       } catch {
-        setIsAttendanceAuthenticated(false);
+        if (isCurrent()) setIsAttendanceAuthenticated(false);
       }
     };
 
     void restoreAttendanceAccess();
     fetchPublicData();
+    return () => attendanceAccessRequest.current.invalidate();
   }, []);
 
   const fetchPublicData = async () => {
@@ -339,7 +351,7 @@ export default function Home() {
 
   const fetchApplicants = async (eventId: string) => {
     const requestId = ++applicantRequestId.current;
-    setApplicantState({ eventId, data: [], status: "loading" });
+    setApplicantState((previous) => ({ eventId, data: previous?.eventId === eventId ? previous.data : [], status: "loading" }));
     try {
       const { data } = await publicRequest<{ data: ClubApplication[] }>(`/api/public/applications/${encodeURIComponent(eventId)}`);
       if (requestId === applicantRequestId.current) setApplicantState({ eventId, data, status: "loaded" });
@@ -350,11 +362,17 @@ export default function Home() {
   };
 
   const fetchRanking = useCallback(async () => {
+    const isCurrent = rankingRequest.current.begin();
+    setIsRankingLoading(true);
+    setRankingError(null);
+    setMonthlyRanking([]);
+    setMonthEventsList([]);
     try {
       const query = attendanceViewMode === "range" && attendanceDateRange
         ? new URLSearchParams({ start_date: attendanceDateRange.startDate, end_date: attendanceDateRange.endDate })
         : new URLSearchParams({ year: String(rankingYear), month: String(rankingMonth) });
       const { members, events: eventsList, applications: apps } = await publicRequest<{ members: ClubMember[]; events: AttendanceEvent[]; applications: ClubApplication[] }>(`/api/public/attendance?${query}`);
+      if (!isCurrent()) return;
       setMonthEventsList(eventsList);
       const ranking = members.map(m => {
         const memberApps = apps.filter(a => a.user_name === m.name) || [];
@@ -370,9 +388,13 @@ export default function Home() {
       ranking.sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
       setMonthlyRanking(ranking);
     } catch (error) {
+      if (!isCurrent()) return;
       console.error("출석 데이터 조회 실패:", error);
+      setRankingError(error instanceof Error ? error.message : "출석부를 불러오지 못했습니다.");
       setMonthlyRanking([]);
       setMonthEventsList([]);
+    } finally {
+      if (isCurrent()) setIsRankingLoading(false);
     }
   }, [attendanceDateRange, attendanceViewMode, rankingMonth, rankingYear]);
 
@@ -404,6 +426,7 @@ export default function Home() {
 
   useEffect(() => {
     if (isRankingModalOpen) void fetchRanking();
+    return () => rankingRequest.current.invalidate();
   }, [isRankingModalOpen, fetchRanking]);
 
   // 🔥 [핵심 보완] 마감/오픈 철통 검증
@@ -453,7 +476,7 @@ export default function Home() {
     if (e.key === 'Enter') handleApplyClick(); 
   };
 
-  const handleAttendanceAuth = async () => {
+  const handleAttendanceAuth = () => run("attendance-auth", async () => {
     if (!attendanceAuthName) return showToast(t.alertName, "error");
     try {
       const { valid } = await publicRequest<{ valid: boolean }>("/api/public/members/verify", {
@@ -462,6 +485,7 @@ export default function Home() {
       });
       if (!valid) return showToast(t.alertNotRegistered, "error");
 
+      attendanceAccessRequest.current.invalidate();
       setIsAttendanceAuthenticated(true);
       setIsAttendanceAuthOpen(false);
       setAttendanceAuthName("");
@@ -469,7 +493,7 @@ export default function Home() {
     } catch (error) {
       showToast(t.alertError + (error instanceof Error ? error.message : ""), "error");
     }
-  };
+  });
 
   const handleApplyClick = () => {
     if (isSubmitting) return; 
@@ -490,13 +514,12 @@ export default function Home() {
     }
   };
 
-  const executeApplication = async () => {
-    if (isSubmitting) return; 
-    setIsSubmitting(true);
+  const executeApplication = () => run("application", async () => {
 
     try {
       if (!selectedEvent?.id) return;
-      const { application } = await publicRequest<{ application: { user_name: string } }>("/api/public/applications", {
+      const eventId = selectedEvent.id;
+      const { application } = await publicRequest<{ application: ClubApplication }>("/api/public/applications", {
         method: "POST",
         body: JSON.stringify({
           event_id: selectedEvent.id,
@@ -514,20 +537,31 @@ export default function Home() {
       });
 
       showToast(`${application.user_name}${t.alertSuccess}`, "success");
+      if (selectedEventId.current !== eventId) return;
+      // The POST already returned the saved application. Do not wait for a
+      // second round trip before showing the new applicant in the list.
+      applicantRequestId.current++;
+      setApplicantState((previous) => ({ eventId, status: "loaded", data: [
+        ...(previous?.eventId === eventId ? previous.data.filter((row) => row.id !== application.id) : []),
+        { ...application, event_id: eventId },
+      ] }));
       setIsGuestPaymentModalOpen(false);
       setUserName(""); setGuestPw(""); setPhoneNum(""); setParticipationType("full");
       setLessonChoice("tue_thu"); setAfterpartyJoin(false); setUserLevel("");
       setGuestSource("인스타"); setGuestReferrer("");
-      fetchApplicants(selectedEvent.id); setActiveTab("list");
+      setActiveTab("list");
+      // If the initial list was unavailable, the POST alone cannot reconstruct
+      // the other applicants. Recover the complete list in that case.
+      if (currentApplicants?.status !== "loaded") void fetchApplicants(eventId);
     } catch (error) {
       showToast(t.alertError + (error instanceof Error ? error.message : ""), "error");
-      if (selectedEvent) void fetchApplicants(selectedEvent.id);
-    } finally {
-      setIsSubmitting(false); 
+      if (selectedEvent && selectedEventId.current === selectedEvent.id) void fetchApplicants(selectedEvent.id);
     }
-  };
+  });
 
   const resetAndCloseModal = () => {
+    selectedEventId.current = null;
+    applicantRequestId.current++;
     setSelectedEvent(null);
     setIsModalOpen(false);
     setUserName(""); 
@@ -558,6 +592,7 @@ export default function Home() {
   const activePolls = polls.filter((poll) => !poll.deadline || new Date(poll.deadline).getTime() >= nowTime);
 
   const openEventModal = (event: CalendarEvent) => {
+    selectedEventId.current = event.id;
     setSelectedEvent({ ...event.extendedProps, id: event.id, title: event.title, start: event.extendedProps.start_at || event.start, end: event.extendedProps.end_at || event.end || null } as SelectedClubEvent);
     void fetchApplicants(event.id);
     setActiveTab("info");
@@ -613,6 +648,7 @@ export default function Home() {
           eventClick={(info) => { 
             const ev = info.event; 
             // 🔥 start, end 누락 방지용 로직
+            selectedEventId.current = ev.id;
             setSelectedEvent({ 
               ...ev.extendedProps,
               id: ev.id, 
@@ -694,7 +730,7 @@ export default function Home() {
           <div className="bg-white p-6 md:p-8 rounded-3xl shadow-2xl w-full max-w-sm border border-slate-100 animate-in fade-in zoom-in duration-200" onClick={e => e.stopPropagation()}>
             <h3 className="font-black text-xl text-slate-900 mb-2">{t.attendanceAuthTitle}</h3><p className="text-xs text-slate-500 mb-6">{t.attendanceAuthDesc}</p>
             <input type="text" placeholder={t.attendanceAuthPlaceholder} className="w-full bg-slate-50 border-2 border-slate-100 p-4 rounded-xl outline-none focus:border-blue-500 text-slate-900 font-bold text-center mb-6 transition-colors" value={attendanceAuthName} onChange={e => setAttendanceAuthName(e.target.value)} onKeyDown={e => e.key === 'Enter' && handleAttendanceAuth()} autoFocus />
-            <div className="flex gap-2"><button onClick={() => setIsAttendanceAuthOpen(false)} className="flex-1 py-3.5 bg-slate-100 text-slate-500 font-bold rounded-xl hover:bg-slate-200 transition-colors">{t.cancel}</button><button onClick={handleAttendanceAuth} className="flex-1 py-3.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/30">{t.enter}</button></div>
+            <div className="flex gap-2"><button onClick={() => setIsAttendanceAuthOpen(false)} className="flex-1 py-3.5 bg-slate-100 text-slate-500 font-bold rounded-xl hover:bg-slate-200 transition-colors">{t.cancel}</button><button disabled={isPending("attendance-auth")} aria-busy={isPending("attendance-auth")} onClick={handleAttendanceAuth} className="flex-1 py-3.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-colors shadow-lg shadow-blue-500/30">{isPending("attendance-auth") ? t.checking : t.enter}</button></div>
           </div>
         </div>
       )}
@@ -739,7 +775,7 @@ export default function Home() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
-                  {monthlyRanking.length === 0 ? <tr><td colSpan={100} className="p-10 text-center text-slate-400">{t.noMembers}</td></tr> : monthlyRanking.map((stat, idx) => (
+                  {isRankingLoading ? <tr><td colSpan={100} className="p-10 text-slate-400" role="status">{t.checking}</td></tr> : rankingError ? <tr><td colSpan={100} className="p-10 text-rose-600" role="alert">{rankingError} <button className="underline" onClick={() => void fetchRanking()}>{lang === "ko" ? "다시 시도" : "Retry"}</button></td></tr> : monthlyRanking.length === 0 ? <tr><td colSpan={100} className="p-10 text-center text-slate-400">{t.noMembers}</td></tr> : monthlyRanking.map((stat, idx) => (
                     <tr key={stat.id} className="hover:bg-slate-50 transition-colors bg-white">
                       <td className="p-2 md:p-3 text-slate-400 font-bold sticky left-0 bg-white/95 backdrop-blur-sm z-10 border-r border-slate-50">{idx + 1}</td><td className="p-2 md:p-3 text-left font-bold text-slate-800 sticky left-8 md:left-12 bg-white/95 backdrop-blur-sm z-10 shadow-[2px_0_5px_-2px_rgba(0,0,0,0.05)] border-r border-slate-50 max-w-[4rem] md:max-w-none truncate">{stat.name}</td><td className="p-2 md:p-3 font-black text-blue-600 bg-blue-50/30 border-r border-slate-50">{stat.count}</td>
                       {monthEventsList.map(ev => {
