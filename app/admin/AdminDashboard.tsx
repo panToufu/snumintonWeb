@@ -117,7 +117,7 @@ export default function AdminDashboard() {
   const [attendanceStartDate, setAttendanceStartDate] = useState(firstDayOfCurrentKoreaMonth);
   const [attendanceEndDate, setAttendanceEndDate] = useState(koreaDateInputValue);
 
-  const [regYear] = useState(new Date().getFullYear());
+  const [regYear, setRegYear] = useState(new Date().getFullYear());
   const [regMonth, setRegMonth] = useState(new Date().getMonth() + 1);
   const [regDates, setRegDates] = useState<string[]>([]); 
   const [regLocation, setRegLocation] = useState("구체");
@@ -1049,9 +1049,9 @@ export default function AdminDashboard() {
             <div className="w-full p-4 md:p-8 overflow-y-auto bg-slate-50 flex flex-col md:flex-row gap-6 md:gap-8">
               <div className="flex-1 bg-white p-4 md:p-6 rounded-3xl shadow-sm border border-slate-200">
                 <div className="flex items-center justify-between mb-4 md:mb-8">
-                  <button onClick={() => setRegMonth(prev => prev === 1 ? 12 : prev - 1)} className="p-2 hover:bg-slate-100 rounded-lg font-bold">◀</button>
+                  <button onClick={() => { if (regMonth === 1) { setRegYear(y => y - 1); setRegMonth(12); } else { setRegMonth(m => m - 1); } }} className="p-2 hover:bg-slate-100 rounded-lg font-bold">◀</button>
                   <h2 className="text-lg md:text-2xl font-black text-slate-800 tracking-tight">{regYear}년 {regMonth}월 등록</h2>
-                  <button onClick={() => setRegMonth(prev => prev === 12 ? 1 : prev + 1)} className="p-2 hover:bg-slate-100 rounded-lg font-bold">▶</button>
+                  <button onClick={() => { if (regMonth === 12) { setRegYear(y => y + 1); setRegMonth(1); } else { setRegMonth(m => m + 1); } }} className="p-2 hover:bg-slate-100 rounded-lg font-bold">▶</button>
                 </div>
                 <div className="grid grid-cols-7 gap-1 md:gap-2 text-center mb-2">
                   <div className="font-bold text-red-400 text-xs md:text-sm">일</div><div className="font-bold text-slate-400 text-xs md:text-sm">월</div><div className="font-bold text-blue-600 text-xs md:text-sm">화</div><div className="font-bold text-slate-400 text-xs md:text-sm">수</div><div className="font-bold text-blue-600 text-xs md:text-sm">목</div><div className="font-bold text-slate-400 text-xs md:text-sm">금</div><div className="font-bold text-blue-600 text-xs md:text-sm">토</div>
